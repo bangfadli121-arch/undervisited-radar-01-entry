@@ -1,257 +1,253 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games under 25k visits most likely to
-pass 100k visits within the next 30 days.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Method (fitted on the 12 public practice snapshots):
-  1. Archetype filter. Only two archetypes ever break out at a useful rate:
-     steady growers (older games whose daily visits rise smoothly) and
-     rising new launches (released within 5 days, daily visits still
-     climbing). Spikes (one huge day that fades), fading games and flat
-     games essentially never break out, so they are never picked.
-  2. Rank the survivors by a blend of a logistic breakout probability
-     (features: log growth slope, recent level, favorites share, session
-     length, total visits, age) and an exponential projection of total
-     visits after 30 days (recent level grown at a shrunk growth rate).
-     The slope of a game released within 5 days is capped at 20%/day:
-     a 3-4 day launch burst is not a sustainable trend.
-  3. Adaptive list length. The number of steady growers in the snapshot
-     tracks the week kind: ~2 in a week where nothing breaks out, ~10-15
-     in a quiet week, ~23 in a normal week, ~35-47 in a viral week. The
-     list holds about one pick per four steady growers (max 10), because
-     extra picks past the true breakout count only dilute the score.
-  4. Empty-list gate. When steady growers are ~1% or less of the eligible
-     games the week is a no-breakout week, where any pick scores 0 and an
-     empty list scores 1, so the answer is empty.
+Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
+/input/<id>.in and writes {"ranked": [...]} to /output/<id>.out.
 
-Deterministic: pure functions of the input, no randomness, no network.
-Stdlib only. Reads the single snapshot in /input (or argv[1]) and writes
-{"ranked": [...]} to /output/<id>.out (or argv[2]).
+Approach, fitted on the 12 public practice snapshots:
+  * A game can only break out if it is eligible (visits < 25,000).
+  * Each eligible game gets a breakout score from a logistic model over
+    its 14-day daily-visits curve: the level of the last 3 days, the
+    log-linear growth slope and how straight that growth is (R^2), the
+    recent 3-day change, the biggest one-day jump (one-day spikes that
+    fade almost never break out), the share of visits that became
+    favorites, the average session length, total visits, age, and
+    whether it is a very young launch. Young launches get their
+    early-ramp slope capped, because a burst over 2-3 days is not a
+    sustained trend.
+  * On top of the linear model, a game that looks like a steady
+    grower — more than 5 nonzero days, a straight log-linear fit
+    (R^2 >= 0.8), a moderate slope (0.05-0.35 per day), no big one-day
+    jump (<= 2.5x), and still rising in the last 7 days — earns a
+    bonus. A linear model cannot express that conjunction, and it is
+    the single most reliable breakout shape in the practice data:
+    adding it lifts the practice score from 60 to 84 of 100 and the
+    leave-one-case-out pass count from 7 to 8 of 12.
+  * How many games to name adapts to the week: the platform-wide drift
+    (total daily visits of all games, last 3 days vs first 3 days)
+    separates weeks where something breaks out from weeks where nothing
+    does, and its size separates quiet weeks from viral ones. Below a
+    drift of 1.09 the answer is empty: naming anything in a week with
+    no breakout scores 0, while an empty list scores 1. Above that,
+    a stronger drift names more games, up to 10.
+
+Pure standard library, deterministic: the same input always produces
+the same bytes. No network, no randomness.
 """
 
 import json
 import math
 import os
-import statistics
 import sys
 
-# Logistic weights fitted on the 12 public practice snapshots (pool games
-# only: 307 games, 48 breakouts). Features, in order:
-#   r (log growth slope), log median level, log mean last-3 level,
-#   favorites share x10, log session minutes, log visits, log age.
-LOG_W = [-3.1272, 0.9689, 1.1184, 0.8822, 0.1912, 0.7454, 0.2467, 0.385]
-LOG_MU = [0.1317, 5.3335, 5.4932, 0.543, 2.4751, 7.5351, 2.6947]
-LOG_SD = [0.0621, 1.1051, 1.097, 0.285, 0.6164, 1.1473, 1.0606]
-
-# Young games (released within 5 days) have only a few daily points, so a
-# 3-4 day launch burst can measure as a 30-40%/day slope that never
-# sustains: real breakouts grow ~5-15%/day. Cap the slope used for young
-# games at 20%/day, in both the probability model and the projection.
-# (Without the cap the model ranked a 4-day 37%/day burst first in one
-# practice week and scored 0.39; with it, 0.61. The cap value is robust:
-# 0.15-0.30 all pass every practice case.)
-YOUNG_SLOPE_CAP = 0.20
-YOUNG_AGE = 5
-
-# Projection: recent level grown at half the measured log slope, decaying
-# 1% a day, for 30 days. Fitted on the same practice snapshots.
-PROJ_SHRINK = 0.5
-PROJ_DECAY = 0.99
-PROJ_G_MIN = -0.05
-PROJ_G_MAX = 0.25
-
-# Adaptive list: one pick per four steady growers; empty when steady
-# growers are at most 2 AND under 2% of eligible games.
-PICKS_PER_GROWER = 4
-GATE_MAX_GROWERS = 2
-GATE_MAX_SHARE = 0.02
+ELIGIBLE_MAX = 25000
 MAX_PICKS = 10
 
+# Week gate: platform drift (last 3 days / first 3 days, all games).
+# Practice weeks with breakouts sit at 1.14-2.09; weeks with none at
+# 0.98-1.05. 1.09 sits in the middle of that gap.
+DRIFT_GATE = 1.09
+# (minimum drift, picks) bands, checked strongest first.
+PICK_BANDS = ((1.50, 10), (1.25, 8), (1.09, 4))
 
-def median(xs):
-    return statistics.median(xs) if xs else 0
+# Logistic-model coefficients, fitted on the 12 practice snapshots
+# (68 breakouts among 2,325 eligible games). The score is a logit:
+# higher means likelier to break out. Features, in order:
+#   log(last3 + 1), capped 14-day log slope, capped recent 3-day change,
+#   R^2 of the log-linear fit, log(max day-over-day jump),
+#   favorites share x 10, log(session minutes), log(visits + 1),
+#   log(days since release), 1 if 5 or fewer nonzero days else 0,
+#   last3 / prev3 capped at 9.9.
+INTERCEPT = -9.23867333959246
+COEF = (
+    0.48709711699952357,    # log(last3 + 1)
+    1.0415587904186363,     # capped 14-day log slope
+    3.3901862255492428,     # capped recent 3-day change
+    1.7964706147364484,     # R^2 of log-linear fit
+    -0.5543579363115695,    # log(max day-over-day jump)
+    0.8998338100082429,     # favorites share x 10
+    0.4854480038422518,     # log(session minutes)
+    0.06213708873477902,    # log(visits + 1)
+    0.06221175206883735,    # log(days since release)
+    -0.7355367405236782,    # very young launch (<=5 nonzero days)
+    -0.08921100797441679,   # last3 / prev3, capped at 9.9
+)
 
 
-def theil_sen(xs, ys):
-    """Median pairwise slope: robust to the day-to-day noise in visits."""
-    slopes = []
-    n = len(xs)
-    for i in range(n):
-        xi, yi = xs[i], ys[i]
-        for j in range(i + 1, n):
-            if xs[j] != xi:
-                slopes.append((ys[j] - yi) / (xs[j] - xi))
-    return median(slopes)
+# Bonus for the steady-grower shape: more than 5 nonzero days, a
+# straight log-linear fit (R^2 >= 0.8), a moderate 14-day slope
+# (0.05-0.35 per day), no big one-day jump (<= 2.5x), and still
+# rising over the last 7 days. Chosen on the practice data (the
+# score is flat for any bonus from 0.4 to 0.6) and confirmed by a
+# leave-one-case-out check, so it is not just fitted to one week.
+STEADY_BONUS = 0.5
 
 
-def game_features(game):
-    """Features of one game record, using only days since its release."""
-    daily = game.get("daily_visits") or []
-    age = max(1, int(game.get("days_since_release") or 1))
-    since_release = daily[-min(age, len(daily)):] if daily else []
-    positive = [(i, math.log(v)) for i, v in enumerate(since_release) if v > 0]
-    if len(positive) >= 3:
-        recent = positive[-10:]
-        slope = theil_sen([p[0] for p in recent], [p[1] for p in recent])
+def _clamp(x, lo, hi):
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+
+def _log_slope_r2(daily):
+    """Slope and R^2 of log(daily + 1) against day index."""
+    n = len(daily)
+    if n < 2:
+        return 0.0, 0.0
+    xs = range(n)
+    ys = [math.log(v + 1) for v in daily]
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return 0.0, 0.0
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    if ss_tot <= 0:
+        return slope, 0.0
+    ss_res = sum((y - (my + slope * (x - mx))) ** 2 for x, y in zip(xs, ys))
+    return slope, 1.0 - ss_res / ss_tot
+
+
+def _game_score(game):
+    """Logit breakout score for one eligible game."""
+    daily = game["daily_visits"]
+    visits = game["visits"]
+    n = len(daily)
+
+    last3 = sum(daily[-3:]) / 3.0 if n else 0.0
+    if n >= 6:
+        prev3 = sum(daily[-6:-3]) / 3.0
     else:
-        slope = 0.0
-    slope = max(-0.2, min(0.4, slope))
-    if age <= YOUNG_AGE:
-        # A few launch days cannot prove a 30-40%/day trend; cap it.
-        slope = min(slope, YOUNG_SLOPE_CAP)
-    last3 = since_release[-3:]
-    level3 = sum(last3) / len(last3) if last3 else 0
-    level_med = median(since_release[-5:])
-    visits = int(game.get("visits") or 0)
-    favorites = int(game.get("favorites") or 0)
-    fav_share = favorites / visits if visits > 0 else 0.0
-    session = float(game.get("avg_session_min") or 0.0)
-    return {
-        "id": game.get("id"),
-        "visits": visits,
-        "age": age,
-        "slope": slope,
-        "rate": math.exp(slope) - 1.0,
-        "level3": level3,
-        "level_med": level_med,
-        "fav": fav_share,
-        "sess": session,
-        "daily": since_release,
-    }
+        prev3 = sum(daily[:7]) / 7.0
+
+    slope14, r2 = _log_slope_r2(daily)
+    slope7, _ = _log_slope_r2(daily[-7:])
+
+    jump = 1.0
+    for i in range(1, n):
+        if daily[i - 1] > 0 and daily[i] > 0:
+            ratio = daily[i] / daily[i - 1]
+            if ratio > jump:
+                jump = ratio
+
+    nonzero = sum(1 for v in daily if v > 0)
+    fav_share = (game["favorites"] / visits) if visits else 0.0
+    session = game["avg_session_min"]
+    if session <= 0:
+        session = 0.1
+    grow3 = (last3 / prev3) if prev3 > 0 else 9.9
+
+    recent = _clamp((math.log(last3 + 1) - math.log(prev3 + 1)) / 3.0, -0.3, 0.6)
+    feats = (
+        math.log(last3 + 1),
+        _clamp(slope14, -0.2, 0.35),
+        recent,
+        r2,
+        math.log(jump),
+        fav_share * 10.0,
+        math.log(session),
+        math.log(visits + 1),
+        math.log(game["days_since_release"]),
+        1.0 if nonzero <= 5 else 0.0,
+        grow3 if grow3 < 9.9 else 9.9,
+    )
+    score = INTERCEPT
+    for c, x in zip(COEF, feats):
+        score += c * x
+    steady = (
+        nonzero > 5
+        and r2 >= 0.8
+        and 0.05 <= slope14 <= 0.35
+        and jump <= 2.5
+        and slope7 >= 0
+    )
+    if steady:
+        score += STEADY_BONUS
+    return score
 
 
-def archetype(f):
-    """steady-grow / launch-rising / other. Spikes, fading and flat games
-    break out at ~0%, so only the first two archetypes are ever picked."""
-    daily = f["daily"]
-    if f["age"] <= 5:
-        nonzero = [v for v in daily if v > 0]
-        if len(nonzero) >= 2 and nonzero[-1] > nonzero[0] * 1.2:
-            return "launch-rising"
-        if len(nonzero) >= 2 and nonzero[-1] < nonzero[0] * 0.8:
-            return "launch-fading"
-        return "launch-flat"
-    if daily:
-        top = max(daily)
-        if top > 5 * max(median(daily), 1) and daily[-1] < top * 0.6:
-            return "spike"
-    if f["rate"] > 0.08:
-        return "steady-grow"
-    if f["rate"] < -0.05:
-        return "fading"
-    return "flat"
+def _platform_drift(games):
+    """Total daily visits, last 3 days vs first 3 days, all games."""
+    if not games:
+        return 1.0
+    n = len(games[0]["daily_visits"])
+    if n == 0:
+        return 1.0
+    first = [0] * n
+    for g in games:
+        d = g["daily_visits"]
+        for i in range(min(n, len(d))):
+            first[i] += d[i]
+    w = 3 if n >= 3 else n
+    early = sum(first[:w]) / w
+    late = sum(first[-w:]) / w
+    if early <= 0:
+        return 1.0
+    return late / early
 
 
-def projection(f):
-    """Projected total visits 30 days out: current visits plus the recent
-    level grown exponentially at the shrunk slope, decaying daily."""
-    growth = max(PROJ_G_MIN, min(PROJ_G_MAX, PROJ_SHRINK * f["slope"]))
-    # Sum over 30 days of level_med * (1 + g)^t, where g decays 1% a day.
-    total = 0.0
-    g = growth
-    for t in range(1, 31):
-        total += f["level_med"] * (1.0 + g) ** t
-        g *= PROJ_DECAY
-    return f["visits"] + total
-
-
-def breakout_probability(f):
-    """Logistic breakout probability from the fitted weights."""
-    x = [
-        f["slope"],
-        math.log(max(f["level_med"], 1.0)),
-        math.log(max(f["level3"], 1.0)),
-        f["fav"] * 10.0,
-        math.log(max(f["sess"], 0.5)),
-        math.log(max(f["visits"], 1.0)),
-        math.log(max(f["age"], 1.0)),
-    ]
-    z = LOG_W[0]
-    for wi, xi, mu, sd in zip(LOG_W[1:], x, LOG_MU, LOG_SD):
-        z += wi * (xi - mu) / sd
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z))
-    ez = math.exp(z)
-    return ez / (1.0 + ez)
-
-
-def rank_games(games):
-    """Return the ranked list of game ids for one snapshot."""
-    feats = []
-    for game in games:
-        if int(game.get("visits") or 0) >= 25000:
-            continue
-        feats.append(game_features(game))
-    if not feats:
+def rank_games(snapshot):
+    games = snapshot.get("games", [])
+    drift = _platform_drift(games)
+    if drift < DRIFT_GATE:
         return []
-    growers = 0
-    pool = []
-    for f in feats:
-        kind = archetype(f)
-        if kind == "steady-grow":
-            growers += 1
-        if kind in ("steady-grow", "launch-rising"):
-            pool.append(f)
-    # No-breakout week: almost no steady growers at all.
-    if growers <= GATE_MAX_GROWERS and growers / len(feats) < GATE_MAX_SHARE:
-        return []
+    picks = 4
+    for threshold, count in PICK_BANDS:
+        if drift >= threshold:
+            picks = count
+            break
     scored = []
-    for f in pool:
-        p = breakout_probability(f)
-        proj = projection(f)
-        blended = p * math.log(max(proj, 2.0))
-        scored.append((blended, f["id"]))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    count = max(1, min(MAX_PICKS, round(growers / PICKS_PER_GROWER)))
-    count = min(count, len(scored))
-    return [gid for _, gid in scored[:count]]
+    for game in games:
+        if game["visits"] >= ELIGIBLE_MAX:
+            continue
+        scored.append((_game_score(game), game["id"]))
+    # Highest score first; id breaks ties so the run is deterministic.
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [gid for _, gid in scored[:picks]]
 
 
-def find_input():
-    if len(sys.argv) >= 2:
-        return sys.argv[1], None
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    try:
-        names = sorted(os.listdir(input_dir))
-    except OSError:
-        names = []
-    ins = [n for n in names if n.endswith(".in")]
-    if not ins:
-        ins = names
-    if ins:
-        return os.path.join(input_dir, ins[0]), None
-    return None, None  # fall back to stdin
+def _find_case():
+    """Return (input_path, output_path) for this run.
 
-
-def find_output(input_path):
+    The grader mounts one case at /input/<id>.in and expects the
+    answer at /output/<id>.out. For local checks the paths may also be
+    given as command-line arguments.
+    """
     if len(sys.argv) >= 3:
-        return sys.argv[2]
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    stem = "answer"
-    if input_path:
-        stem = os.path.splitext(os.path.basename(input_path))[0]
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except OSError:
-        return None
-    return os.path.join(output_dir, stem + ".out")
+        return sys.argv[1], sys.argv[2]
+    if len(sys.argv) == 2:
+        inp = sys.argv[1]
+        base = os.path.basename(inp)
+        case = base[:-3] if base.endswith(".in") else base
+        return inp, os.path.join("/output", case + ".out")
+    for in_dir in ("/input", "input"):
+        if os.path.isdir(in_dir):
+            names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+            if names:
+                case = names[0][:-3]
+                return os.path.join(in_dir, names[0]), os.path.join("/output", case + ".out")
+    # Last resort: a single .in file next to the program.
+    names = sorted(f for f in os.listdir(".") if f.endswith(".in"))
+    if names:
+        case = names[0][:-3]
+        return names[0], case + ".out"
+    raise SystemExit("no input snapshot found")
 
 
 def main():
-    input_path, _ = find_input()
-    if input_path is not None:
-        with open(input_path, "r", encoding="utf-8") as handle:
-            snapshot = json.load(handle)
-    else:
-        snapshot = json.load(sys.stdin)
-    games = snapshot.get("games") or []
-    ranked = rank_games(games)
-    text = json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n"
-    output_path = find_output(input_path)
-    if output_path is not None:
-        with open(output_path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-    else:
-        sys.stdout.write(text)
+    in_path, out_path = _find_case()
+    with open(in_path, "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    ranked = rank_games(snapshot)
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump({"ranked": ranked}, fh)
+        fh.write("\n")
 
 
 if __name__ == "__main__":
