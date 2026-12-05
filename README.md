@@ -1,5 +1,9 @@
 # Undervisited Radar — Ronde 2
 
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/bangfadli121-arch/undervisited-radar-01-entry/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/bangfadli121-arch/undervisited-radar-01-entry/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+
 Program Python (stdlib saja) yang membaca satu snapshot game Roblox
 dan menulis daftar peringkat game di bawah 25.000 kunjungan yang paling
 mungkin menembus 100.000 kunjungan dalam 30 hari ke depan.
@@ -7,39 +11,59 @@ mungkin menembus 100.000 kunjungan dalam 30 hari ke depan.
 ## Cara jalan
 
 Sesuai RULES, entry membaca `/input/<id>.in` dan menulis
-`/output/<id>.out`. Bila dijalankan lokal tanpa `/input`, program
-membaca snapshot JSON dari stdin dan menulis `{"ranked": [...]}` ke
-stdout.
+`/output/<id>.out`. Di bawah `grade-local --driver process`, mount
+diteruskan lewat environment variables `MAKEFUN_INPUT_DIR` /
+`MAKEFUN_OUTPUT_DIR`, jadi program membaca dari sana dulu. Tanpa
+keduanya, program membaca file/direktori dari `argv[1]`, atau snapshot
+JSON dari stdin dan menulis `{"ranked": [...]}` ke stdout.
 
-## Logika
+## Logika (4 pilar)
 
 1. **Eligible saja** — buang game dengan visits >= 25.000.
-2. **Gugur struktural** — pola yang di 12 practice TIDAK PERNAH
-   breakout (0-dari-ratusan): umur > 70 hari, akselerasi 3-hari
-   terakhir ekstrem (r33 > 1.75), kemiringan 7-hari terakhir ekstrem
-   (slope7 > 0.35). Itu pola spike yang selalu padam.
-3. **Proyeksi 30 hari** — dari level 3-hari terakhir dengan laju
-   pertumbuhan log harian yang di-cap (game muda cap lebih rendah;
-   game umur 1–2 hari pakai laju asumsi).
-4. **Skor gabungan** — log proyeksi + fungsi band akselerasi (puncak
-   di r33 1.3–1.6 dan slope7 0.15–0.28: pertumbuhan sedang yang
-   bertahan, bukan ledakan) + konsistensi naik harian + kualitas
-   organik (favorites, durasi sesi), dikurangi penalti spike/fading.
-5. **Jumlah pick adaptif** — hanya kandidat di atas ambang skor,
-   dibatasi menurut banyaknya kandidat: minggu sepi sedikit,
-   minggu viral sampai 10.
-6. **Gate minggu tanpa-breakout** — keluarkan `[]` hanya bila skor
-   teratas rendah DAN drift platform datar/turun. Satu pick di
-   minggu sepi = 0, jadi gate ini konservatif.
+2. **Fitur dari 14 hari terakhir** — hanya hari sejak rilis (nol
+   pra-rilis dibuang): level 3/7 hari terakhir (L3, L7), rasio
+   minggu-ke-minggu (r77) dan akselerasi 3 hari (r33), slope regresi
+   log(d+1), fraksi hari naik, pangsa spike, rasio favorit, durasi
+   sesi, umur rilis.
+3. **Gugur struktural** — pola yang di practice hampir tidak pernah
+   breakout: umur > 70 hari, akselerasi ekstrem (r33 > 1,75),
+   slope 7-hari ekstrem (slope7 > 0,35).
+4. **Proyeksi 30 hari + skor** — proyeksi eksponensial dengan laju
+   tumbuh di-cap (12%/hari untuk umur <= 5 hari, 18% selebihnya),
+   digabung dengan band momentum (r33, slope7), konsistensi naik,
+   favorit, dan sesi; penalti untuk level tinggi yang datar
+   (L3 > 1500), spike tunggal (spike > 0,55), dan fading (puncak
+   sebelum 3 hari terakhir dan L3 < 50% puncak).
+5. **Gate minggu sepi + jumlah pick adaptif** — bila skor terbaik
+   < 2,2 DAN rasio platform (paruh kedua / paruh pertama kunjungan
+   harian semua game) <= 1,08, jawab `[]`: di minggu tanpa breakout
+   hanya list kosong yang dapat poin. Jika tidak, pick kandidat
+   skor >= 1,2, dibatasi 3 pick bila kandidat <= 4, 4 pick bila
+   <= 7, dan 10 pick selebihnya.
 
-## Hasil lokal (12 practice + contoh, bar 0.4)
+Revisi ronde 2: penalti r77 > 4 dihapus — rasio minggu-ke-minggu yang
+sangat tinggi itu normal di minggu viral (seluruh platform naik), dan
+menghukumnya justru menurunkan game yang breakout di sana.
 
-Skor mentah total **10.30 / 13**, **13/13 lolos**, 3/3 minggu
-tanpa-breakout dijawab `[]`, minggu quiet rata-rata 0.77 dan viral
-rata-rata 0.73. Ronde 1 ("Steady Signal") skor asli 84; versi ini
-dibangun untuk mengalahkannya.
+## Hasil practice (checker resmi kit, 13 case)
 
-## File
+| Case | Skor |
+| ---- | ---- |
+| ex1 | 1,0000 |
+| p01 (quiet) | 0,6131 |
+| p02 (quiet) | 1,0000 |
+| p03 (quiet) | 0,7654 |
+| p04 (normal) | 0,5531 |
+| p05 (normal) | 0,6367 |
+| p06 (normal) | 0,6204 |
+| p07 (viral) | 0,6321 |
+| p08 (viral) | 0,8701 |
+| p09 (viral) | 0,7760 |
+| p10 (tanpa breakout) | 1,0000 — `[]` |
+| p11 (tanpa breakout) | 1,0000 — `[]` |
+| p12 (tanpa breakout) | 1,0000 — `[]` |
 
-- `main.py` — program (Python 3.13, stdlib saja, deterministik)
-- `LICENSE` — MIT
+Total mentah 10,47/13; 13/13 lolos bar 0,4; `grade-local` 100/100.
+Rata-rata minggu quiet 0,79, minggu viral 0,76. Waktu run ~45 ms
+per case, deterministik (dua run byte-identik), tanpa network dan
+tanpa random.
