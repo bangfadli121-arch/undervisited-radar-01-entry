@@ -5,8 +5,9 @@ di bawah 25.000 kunjungan yang paling mungkin menembus 100.000 kunjungan
 dalam 30 hari ke depan.
 
 Cara jalan (sesuai RULES): baca /input/<id>.in, tulis /output/<id>.out.
-Bila /input tidak ada (mis. dijalankan lokal), baca stdin dan tulis
-ke stdout sebagai cadangan.
+Di sandbox proses lokal, mount point itu disampaikan lewat environment
+(MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR) — program memakai env itu
+bila ada, lalu /input dan /output, lalu stdin/stdout sebagai cadangan.
 
 Logika, diringkas:
   1. Hanya game eligible (visits < 25000).
@@ -203,15 +204,23 @@ def rank(snapshot):
     return cand[:cap]
 
 
+def mount_dir(env_name, default):
+    """Direktori mount: dari environment sandbox, lalu path baku."""
+    d = os.environ.get(env_name)
+    return d if d else default
+
+
 def main():
+    in_dir = mount_dir("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = mount_dir("MAKEFUN_OUTPUT_DIR", "/output")
     in_path = None
     out_path = None
-    if os.path.isdir("/input"):
-        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
+    if os.path.isdir(in_dir):
+        ins = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
         if ins:
-            in_path = os.path.join("/input", ins[0])
+            in_path = os.path.join(in_dir, ins[0])
             stem = ins[0][:-3]
-            out_path = os.path.join("/output", stem + ".out")
+            out_path = os.path.join(out_dir, stem + ".out")
     if in_path is not None:
         with open(in_path, "r", encoding="utf-8") as fh:
             snapshot = json.load(fh)
@@ -223,7 +232,7 @@ def main():
     picks = rank(snapshot)
     text = json.dumps({"ranked": picks})
     if out_path is not None:
-        os.makedirs("/output", exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(text)
     else:
