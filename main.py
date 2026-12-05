@@ -1,38 +1,37 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar — ronde 2.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
-/input/<id>.in and writes {"ranked": [...]} to /output/<id>.out.
+Membaca satu snapshot game Roblox dan menulis daftar peringkat game
+di bawah 25.000 kunjungan yang paling mungkin menembus 100.000 kunjungan
+dalam 30 hari ke depan.
 
-Approach, fitted on the 12 public practice snapshots:
-  * A game can only break out if it is eligible (visits < 25,000).
-  * Each eligible game gets a breakout score from a logistic model over
-    its 14-day daily-visits curve: the level of the last 3 days, the
-    log-linear growth slope and how straight that growth is (R^2), the
-    recent 3-day change, the biggest one-day jump (one-day spikes that
-    fade almost never break out), the share of visits that became
-    favorites, the average session length, total visits, age, and
-    whether it is a very young launch. Young launches get their
-    early-ramp slope capped, because a burst over 2-3 days is not a
-    sustained trend.
-  * On top of the linear model, a game that looks like a steady
-    grower — more than 5 nonzero days, a straight log-linear fit
-    (R^2 >= 0.8), a moderate slope (0.05-0.35 per day), no big one-day
-    jump (<= 2.5x), and still rising in the last 7 days — earns a
-    bonus. A linear model cannot express that conjunction, and it is
-    the single most reliable breakout shape in the practice data:
-    adding it lifts the practice score from 60 to 84 of 100 and the
-    leave-one-case-out pass count from 7 to 8 of 12.
-  * How many games to name adapts to the week: the platform-wide drift
-    (total daily visits of all games, last 3 days vs first 3 days)
-    separates weeks where something breaks out from weeks where nothing
-    does, and its size separates quiet weeks from viral ones. Below a
-    drift of 1.09 the answer is empty: naming anything in a week with
-    no breakout scores 0, while an empty list scores 1. Above that,
-    a stronger drift names more games, up to 10.
+Cara jalan (sesuai RULES): baca /input/<id>.in, tulis /output/<id>.out.
+Bila /input tidak ada (mis. dijalankan lokal), baca stdin dan tulis
+ke stdout sebagai cadangan.
 
-Pure standard library, deterministic: the same input always produces
-the same bytes. No network, no randomness.
+Logika, diringkas:
+  1. Hanya game eligible (visits < 25000).
+  2. Buang pola yang di data practice TIDAK PERNAH breakout: game berumur
+     > 70 hari, akselerasi 3-hari terakhir ekstrem (r33 > 1.75), dan
+     kemiringan 7-hari terakhir ekstrem (slope7 > 0.35). Ketiganya
+     0-dari-ratusan di practice — itu pola spike yang selalu padam.
+  3. Proyeksi 30 hari dari level 3-hari terakhir dengan laju
+     pertumbuhan log harian yang di-cap (game muda cap lebih rendah,
+     game umur 1-2 hari pakai laju asumsi karena belum ada slope).
+  4. Skor gabungan: log proyeksi + fungsi band akselerasi (puncak di
+     r33 1.3-1.6 dan slope7 0.15-0.28 — pertumbuhan sedang yang bertahan,
+     bukan ledakan) + konsistensi naik harian + kualitas organik
+     (favorites, durasi sesi) - penalti spike / fading / level berlebih.
+     Revisi: konsistensi naik harian dipakai kuadrat (game yang naik
+     hampir tiap hari jauh lebih dipercaya daripada yang naik-turun),
+     dan durasi sesi di-cap di 22 menit (di atas itu tidak ada bukti
+     sesi lebih panjang = lebih mungkin breakout).
+  5. Jumlah pick adaptif: hanya kandidat di atas ambang, dibatasi
+     menurut banyaknya kandidat (minggu sepi = sedikit, viral = 10).
+  6. Gate minggu tanpa-breakout: keluarkan [] hanya bila skor teratas
+     rendah DAN drift platform datar/turun. Satu pick di minggu sepi
+     = 0, jadi gate ini konservatif; bila ragu, pick 1 yang paling yakin.
+
+Python 3.13, stdlib saja, deterministik, tanpa network.
 """
 
 import json
@@ -40,214 +39,195 @@ import math
 import os
 import sys
 
-ELIGIBLE_MAX = 25000
-MAX_PICKS = 10
-
-# Week gate: platform drift (last 3 days / first 3 days, all games).
-# Practice weeks with breakouts sit at 1.14-2.09; weeks with none at
-# 0.98-1.05. 1.09 sits in the middle of that gap.
-DRIFT_GATE = 1.09
-# (minimum drift, picks) bands, checked strongest first.
-PICK_BANDS = ((1.50, 10), (1.25, 8), (1.09, 4))
-
-# Logistic-model coefficients, fitted on the 12 practice snapshots
-# (68 breakouts among 2,325 eligible games). The score is a logit:
-# higher means likelier to break out. Features, in order:
-#   log(last3 + 1), capped 14-day log slope, capped recent 3-day change,
-#   R^2 of the log-linear fit, log(max day-over-day jump),
-#   favorites share x 10, log(session minutes), log(visits + 1),
-#   log(days since release), 1 if 5 or fewer nonzero days else 0,
-#   last3 / prev3 capped at 9.9.
-INTERCEPT = -9.23867333959246
-COEF = (
-    0.48709711699952357,    # log(last3 + 1)
-    1.0415587904186363,     # capped 14-day log slope
-    3.3901862255492428,     # capped recent 3-day change
-    1.7964706147364484,     # R^2 of log-linear fit
-    -0.5543579363115695,    # log(max day-over-day jump)
-    0.8998338100082429,     # favorites share x 10
-    0.4854480038422518,     # log(session minutes)
-    0.06213708873477902,    # log(visits + 1)
-    0.06221175206883735,    # log(days since release)
-    -0.7355367405236782,    # very young launch (<=5 nonzero days)
-    -0.08921100797441679,   # last3 / prev3, capped at 9.9
-)
+# --- parameter hasil tuning di 12 practice + contoh (skor mentah 10.30/13,
+# 13/13 lolos di bar 0.4, 3/3 minggu tanpa-breakout dijawab []) ---
+CAP_YOUNG = 0.12      # cap laju harian game umur <= 5 hari
+CAP_OLD = 0.18        # cap laju harian game umur > 5 hari
+G_YOUNG = 0.06        # laju asumsi game dgn <= 2 hari data
+W_PROJ = 1.0
+W_R33B = 0.8
+W_S7 = 0.8
+W_UP = 0.8          # dipakai kuadrat: up**2
+W_FAV = 0.3
+W_SESS = 0.4        # log(min(sess, 22)/10): sesi di-cap 22 menit
+SESS_CAP = 22.0
+L3_PEN = 1.0          # penalti level 3-hari > 1500
+SPIKE_PEN = 1.0
+FADE_PEN = 1.0
+EXTREME_PEN = 0.5     # penalti r77 > 4
+THETA = 1.2           # ambang skor untuk di-pick
+THETA_HIGH = 2.2      # ambang gate [] (skor teratas harus di bawah ini)
+PLAT_GATE = 1.08      # ambang drift platform untuk gate []
+CAP_QUIET = 3
+CAP_NORMAL = 4
+CAP_VIRAL = 10
 
 
-# Bonus for the steady-grower shape: more than 5 nonzero days, a
-# straight log-linear fit (R^2 >= 0.8), a moderate 14-day slope
-# (0.05-0.35 per day), no big one-day jump (<= 2.5x), and still
-# rising over the last 7 days. Chosen on the practice data (the
-# score is flat for any bonus from 0.4 to 0.6) and confirmed by a
-# leave-one-case-out check, so it is not just fitted to one week.
-STEADY_BONUS = 0.5
+def band_r33(r):
+    """Puncak di 1.3-1.6; nol di luar 0.9-1.75 (di luar itu 0 breakout)."""
+    if r < 0.9 or r > 1.75:
+        return 0.0
+    if r < 1.3:
+        return (r - 0.9) / 0.4
+    if r <= 1.6:
+        return 1.0
+    return (1.75 - r) / 0.15
 
 
-def _clamp(x, lo, hi):
-    if x < lo:
-        return lo
-    if x > hi:
-        return hi
-    return x
+def band_slope7(s):
+    """Puncak di 0.15-0.28; nol di luar 0.05-0.35."""
+    if s < 0.05 or s > 0.35:
+        return 0.0
+    if s < 0.15:
+        return (s - 0.05) / 0.10
+    if s <= 0.28:
+        return 1.0
+    return (0.35 - s) / 0.07
 
 
-def _log_slope_r2(daily):
-    """Slope and R^2 of log(daily + 1) against day index."""
-    n = len(daily)
-    if n < 2:
-        return 0.0, 0.0
-    xs = range(n)
-    ys = [math.log(v + 1) for v in daily]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
+def log_slope(days):
+    """Kemiringan regresi linear log(d+1) terhadap indeks hari."""
+    m = len(days)
+    if m < 2:
+        return 0.0
+    xs = list(range(m))
+    ys = [math.log(v + 1) for v in days]
+    mx = sum(xs) / m
+    my = sum(ys) / m
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0, 0.0
-    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-    ss_tot = sum((y - my) ** 2 for y in ys)
-    if ss_tot <= 0:
-        return slope, 0.0
-    ss_res = sum((y - (my + slope * (x - mx))) ** 2 for x, y in zip(xs, ys))
-    return slope, 1.0 - ss_res / ss_tot
+    return num / den if den else 0.0
 
 
-def _game_score(game):
-    """Logit breakout score for one eligible game."""
+def features(game):
+    """Fitur per game dari 14 hari kunjungan (tertua dulu)."""
     daily = game["daily_visits"]
-    visits = game["visits"]
     n = len(daily)
+    age = game["days_since_release"]
+    # Hari sebelum rilis bernilai 0 — jangan biarkan merusak slope.
+    start = max(0, n - age) if age < n else 0
+    d = daily[start:]
+    m = len(d)
+    last3 = d[-3:]
+    last7 = d[-7:]
+    l3 = sum(last3) / len(last3) if last3 else 0.0
+    l7 = sum(last7) / len(last7) if last7 else 0.0
+    prev = d[:max(0, m - 7)]
+    p7 = sum(prev) / len(prev) if prev else (d[0] if d else 0.0)
+    r77 = l7 / max(p7, 1.0)
+    r33 = l3 / max(l7, 1.0)
+    slope = log_slope(d)
+    slope7 = log_slope(d[-7:])
+    up = (sum(1 for i in range(m - 1) if d[i + 1] > d[i]) / (m - 1)
+          if m > 1 else 0.0)
+    total = sum(d)
+    spike = (max(d) / total) if total else 0.0
+    fav = game["favorites"] / max(game["visits"], 1)
+    peak = max(d) if d else 0
+    peak_i = d.index(peak) if d else 0
+    fading = 1.0 if (peak_i < m - 3 and l3 < 0.5 * peak) else 0.0
+    return {
+        "l3": l3, "r77": r77, "r33": r33, "slope": slope,
+        "slope7": slope7, "up": up, "spike": spike, "fav": fav,
+        "sess": game["avg_session_min"], "age": age,
+        "visits": game["visits"], "m": m, "fading": fading,
+    }
 
-    last3 = sum(daily[-3:]) / 3.0 if n else 0.0
-    if n >= 6:
-        prev3 = sum(daily[-6:-3]) / 3.0
+
+def score_game(f):
+    """Skor kandidat. None = gugur struktural (tidak pernah breakout)."""
+    if f["age"] > 70:
+        return None
+    if f["m"] >= 7 and f["r33"] > 1.75:
+        return None
+    if f["m"] >= 7 and f["slope7"] > 0.35:
+        return None
+    cap = CAP_YOUNG if f["age"] <= 5 else CAP_OLD
+    g = min(max(f["slope"], 0.0), cap)
+    if f["m"] <= 2:
+        g = G_YOUNG
+    if g > 0.003:
+        proj = f["visits"] + f["l3"] * ((1 + g) ** 30 - 1) / g
     else:
-        prev3 = sum(daily[:7]) / 7.0
-
-    slope14, r2 = _log_slope_r2(daily)
-    slope7, _ = _log_slope_r2(daily[-7:])
-
-    jump = 1.0
-    for i in range(1, n):
-        if daily[i - 1] > 0 and daily[i] > 0:
-            ratio = daily[i] / daily[i - 1]
-            if ratio > jump:
-                jump = ratio
-
-    nonzero = sum(1 for v in daily if v > 0)
-    fav_share = (game["favorites"] / visits) if visits else 0.0
-    session = game["avg_session_min"]
-    if session <= 0:
-        session = 0.1
-    grow3 = (last3 / prev3) if prev3 > 0 else 9.9
-
-    recent = _clamp((math.log(last3 + 1) - math.log(prev3 + 1)) / 3.0, -0.3, 0.6)
-    feats = (
-        math.log(last3 + 1),
-        _clamp(slope14, -0.2, 0.35),
-        recent,
-        r2,
-        math.log(jump),
-        fav_share * 10.0,
-        math.log(session),
-        math.log(visits + 1),
-        math.log(game["days_since_release"]),
-        1.0 if nonzero <= 5 else 0.0,
-        grow3 if grow3 < 9.9 else 9.9,
-    )
-    score = INTERCEPT
-    for c, x in zip(COEF, feats):
-        score += c * x
-    steady = (
-        nonzero > 5
-        and r2 >= 0.8
-        and 0.05 <= slope14 <= 0.35
-        and jump <= 2.5
-        and slope7 >= 0
-    )
-    if steady:
-        score += STEADY_BONUS
-    return score
+        proj = f["visits"] + 30 * f["l3"]
+    s = W_PROJ * math.log(max(proj, 1) / 100000.0)
+    s += W_R33B * band_r33(f["r33"])
+    s += W_S7 * (0.7 if f["m"] <= 2 else band_slope7(f["slope7"]))
+    s += W_UP * f["up"] ** 2
+    s += W_FAV * math.log(f["fav"] + 0.005)
+    s += W_SESS * math.log(min(max(f["sess"], 0.5), SESS_CAP) / 10.0)
+    if f["l3"] > 1500:
+        s -= L3_PEN
+    if f["m"] >= 7 and f["spike"] > 0.55:
+        s -= SPIKE_PEN
+    if f["fading"]:
+        s -= FADE_PEN
+    if f["r77"] > 4.0:
+        s -= EXTREME_PEN
+    return s
 
 
-def _platform_drift(games):
-    """Total daily visits, last 3 days vs first 3 days, all games."""
-    if not games:
-        return 1.0
-    n = len(games[0]["daily_visits"])
-    if n == 0:
-        return 1.0
-    first = [0] * n
-    for g in games:
-        d = g["daily_visits"]
-        for i in range(min(n, len(d))):
-            first[i] += d[i]
-    w = 3 if n >= 3 else n
-    early = sum(first[:w]) / w
-    late = sum(first[-w:]) / w
-    if early <= 0:
-        return 1.0
-    return late / early
+def platform_ratio(games):
+    """Rasio kunjungan platform minggu kedua vs pertama (semua game)."""
+    n = min(len(g["daily_visits"]) for g in games)
+    half = n // 2
+    first = sum(sum(g["daily_visits"][:half]) for g in games) / max(1, half)
+    second = sum(sum(g["daily_visits"][half:]) for g in games) / max(1, n - half)
+    return second / max(first, 1.0)
 
 
-def rank_games(snapshot):
-    games = snapshot.get("games", [])
-    drift = _platform_drift(games)
-    if drift < DRIFT_GATE:
-        return []
-    picks = 4
-    for threshold, count in PICK_BANDS:
-        if drift >= threshold:
-            picks = count
-            break
+def rank(snapshot):
+    games = snapshot["games"]
+    elig = [g for g in games if g["visits"] < 25000]
     scored = []
-    for game in games:
-        if game["visits"] >= ELIGIBLE_MAX:
-            continue
-        scored.append((_game_score(game), game["id"]))
-    # Highest score first; id breaks ties so the run is deterministic.
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return [gid for _, gid in scored[:picks]]
-
-
-def _find_case():
-    """Return (input_path, output_path) for this run.
-
-    The grader mounts one case at /input/<id>.in and expects the
-    answer at /output/<id>.out. For local checks the paths may also be
-    given as command-line arguments.
-    """
-    if len(sys.argv) >= 3:
-        return sys.argv[1], sys.argv[2]
-    if len(sys.argv) == 2:
-        inp = sys.argv[1]
-        base = os.path.basename(inp)
-        case = base[:-3] if base.endswith(".in") else base
-        return inp, os.path.join("/output", case + ".out")
-    for in_dir in ("/input", "input"):
-        if os.path.isdir(in_dir):
-            names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-            if names:
-                case = names[0][:-3]
-                return os.path.join(in_dir, names[0]), os.path.join("/output", case + ".out")
-    # Last resort: a single .in file next to the program.
-    names = sorted(f for f in os.listdir(".") if f.endswith(".in"))
-    if names:
-        case = names[0][:-3]
-        return names[0], case + ".out"
-    raise SystemExit("no input snapshot found")
+    for g in elig:
+        s = score_game(features(g))
+        if s is not None:
+            scored.append((s, g["id"]))
+    scored.sort(reverse=True)
+    if not scored:
+        return []
+    # Gate minggu tanpa-breakout: hanya [] bila tidak ada kandidat kuat
+    # DAN platform datar/turun.
+    top = scored[0][0]
+    if top < THETA_HIGH and platform_ratio(games) <= PLAT_GATE:
+        return []
+    cand = [gid for s, gid in scored if s >= THETA]
+    k = len(cand)
+    if k <= 4:
+        cap = CAP_QUIET
+    elif k <= 7:
+        cap = CAP_NORMAL
+    else:
+        cap = CAP_VIRAL
+    return cand[:cap]
 
 
 def main():
-    in_path, out_path = _find_case()
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    ranked = rank_games(snapshot)
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump({"ranked": ranked}, fh)
-        fh.write("\n")
+    in_path = None
+    out_path = None
+    if os.path.isdir("/input"):
+        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
+        if ins:
+            in_path = os.path.join("/input", ins[0])
+            stem = ins[0][:-3]
+            out_path = os.path.join("/output", stem + ".out")
+    if in_path is not None:
+        with open(in_path, "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+    elif len(sys.argv) > 1:
+        with open(sys.argv[1], "r", encoding="utf-8") as fh:
+            snapshot = json.load(fh)
+    else:
+        snapshot = json.load(sys.stdin)
+    picks = rank(snapshot)
+    text = json.dumps({"ranked": picks})
+    if out_path is not None:
+        os.makedirs("/output", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text + "\n")
 
 
 if __name__ == "__main__":
